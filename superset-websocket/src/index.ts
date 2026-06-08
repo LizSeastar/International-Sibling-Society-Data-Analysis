@@ -44,7 +44,7 @@ export type SupersetError<ExtraType = Record<string, any> | null> = {
   message: string;
 };
 
-type ListenerFunction = (results: StreamResult[]) => void;
+type ListenerFunction = (results: StreamResult[]) => void | Promise<void>;
 interface EventValue {
   id: string;
   channel_id: string;
@@ -219,7 +219,7 @@ export const fetchRangeFromStream = async ({
   try {
     const reply = await redis.xrange(streamName, startId, endId);
     if (!reply || !reply.length) return;
-    listener(reply as StreamResult[]);
+    await listener(reply as StreamResult[]);
   } catch (e) {
     logger.error(e);
   }
@@ -254,7 +254,11 @@ export const subscribeToGlobalStream = async (
       if (!results.length) {
         continue;
       }
-      listener(results as StreamResult[]);
+      // Await the listener before advancing so that batches are processed
+      // sequentially. processStreamResults yields to the event loop mid-batch
+      // for large bursts; without awaiting here a subsequent xread could start
+      // a concurrent batch and interleave out-of-order sends to clients.
+      await listener(results as StreamResult[]);
       setLastFirehoseId(results[length - 1][0]);
     } catch (e) {
       logger.error(e);
