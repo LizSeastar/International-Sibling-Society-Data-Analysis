@@ -18,6 +18,7 @@
 
 import copy
 from collections.abc import Generator
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -243,6 +244,258 @@ def test_import_existing_dashboard_with_permission(
     # Assert that the can write to dashboard was checked
     mock_can_access.assert_called_once_with("can_write", "Dashboard")
     mock_can_access_dashboard.assert_called_once_with(dashboard)
+
+
+def test_import_soft_deleted_dashboard_overwrite_restores_in_place(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    Overwrite-importing a soft-deleted dashboard must restore the row in
+    place rather than hard-delete-and-replace. A hard delete would
+    cascade through dashboard_slices junctions; in-place restore
+    preserves them.
+
+    Asserts not just that the PK survives, but that the
+    ``dashboard_slices`` junction rows do too — that's the whole point
+    of restore-in-place vs delete-and-replace, so a regression that
+    re-introduces the hard-delete shape must trip this test.
+    """
+    from superset.connectors.sqla.models import Database, SqlaTable
+    from superset.models.dashboard import dashboard_slices
+    from superset.models.slice import Slice
+
+    mocker.patch.object(security_manager, "can_access", return_value=True)
+    mocker.patch.object(security_manager, "can_access_dashboard", return_value=True)
+
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    original_id = existing.id
+
+    # Attach a chart via the dashboard_slices M2M before soft-delete so
+    # we can assert the junction row survives the restore-in-place.
+    dataset = SqlaTable(
+        table_name="junction_test_table",
+        database=Database(database_name="junction_test_db", sqlalchemy_uri="sqlite://"),
+    )
+    session_with_data.add(dataset)
+    session_with_data.flush()
+    chart = Slice(
+        slice_name="junction_test_chart",
+        datasource_id=dataset.id,
+        datasource_type="table",
+    )
+    session_with_data.add(chart)
+    session_with_data.flush()
+    existing.slices.append(chart)
+    session_with_data.flush()
+    chart_id = chart.id
+
+    junction_before = (
+        session_with_data.query(dashboard_slices)
+        .filter(
+            dashboard_slices.c.dashboard_id == original_id,
+            dashboard_slices.c.slice_id == chart_id,
+        )
+        .count()
+    )
+    assert junction_before == 1, "junction row precondition not established"
+
+    existing.deleted_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    session_with_data.flush()
+
+    admin = User(
+        first_name="Alice",
+        last_name="Doe",
+        email="adoe@example.org",
+        username="admin",
+        roles=[Role(name="Admin")],
+    )
+
+    with override_user(admin):
+        dashboard = import_dashboard(dashboard_config, overwrite=True)
+
+    assert dashboard.id == original_id
+    assert dashboard.deleted_at is None
+
+    # The junction row survived the restore — if a future regression
+    # switched back to delete-and-replace, this row would have been
+    # cascaded away.
+    junction_after = (
+        session_with_data.query(dashboard_slices)
+        .filter(
+            dashboard_slices.c.dashboard_id == original_id,
+            dashboard_slices.c.slice_id == chart_id,
+        )
+        .count()
+    )
+    assert junction_after == 1, (
+        "dashboard_slices junction was lost across restore-via-import; "
+        "Option C requires in-place restore, not delete-and-replace"
+    )
+
+
+def test_import_soft_deleted_dashboard_non_overwrite_restores_for_owner(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    Non-overwrite re-import of a soft-deleted UUID is implicitly a
+    restore-and-update: the user is bringing the dashboard back by
+    uploading it again. The same ownership rule as the overwrite path
+    applies, so an owner (or admin) succeeds without setting
+    overwrite=True.
+    """
+    mocker.patch.object(security_manager, "can_access", return_value=True)
+    mocker.patch.object(security_manager, "can_access_dashboard", return_value=True)
+
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    original_id = existing.id
+    existing.deleted_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    session_with_data.flush()
+
+    admin = User(
+        first_name="Alice",
+        last_name="Doe",
+        email="adoe@example.org",
+        username="admin",
+        roles=[Role(name="Admin")],
+    )
+
+    with override_user(admin):
+        dashboard = import_dashboard(dashboard_config, overwrite=False)
+
+    assert dashboard.id == original_id
+    assert dashboard.deleted_at is None
+
+
+def test_import_soft_deleted_dashboard_non_overwrite_raises_for_non_owner(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    Non-overwrite re-import that would resurrect a soft-deleted dashboard
+    must respect ownership: a non-owner without admin role cannot
+    restore-via-import. Mirrors the explicit /restore endpoint's check.
+    """
+    mocker.patch.object(security_manager, "can_access", return_value=True)
+    mocker.patch.object(security_manager, "can_access_dashboard", return_value=True)
+
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    existing.deleted_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    session_with_data.flush()
+
+    non_owner = User(
+        first_name="Bob",
+        last_name="Roe",
+        email="bob@example.org",
+        username="bob",
+        roles=[Role(name="Gamma")],
+    )
+
+    with override_user(non_owner):
+        with pytest.raises(ImportFailedError) as excinfo:
+            import_dashboard(dashboard_config, overwrite=False)
+    assert "permissions to restore" in str(excinfo.value)
+
+
+def test_import_soft_deleted_dashboard_raises_when_caller_lacks_can_write(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    Case B: re-import of a soft-deleted UUID by a caller without
+    can_write must raise, not silently return the soft-deleted row.
+
+    The dashboard endpoint already gates on can_write Dashboard, so the
+    primary way to hit this is a programmatic caller that bypassed the
+    endpoint or a service-account with no permissions. Either way the
+    correct response is a raise -- silently returning the soft-deleted
+    dashboard would let callers reattach to it and surface a hidden row.
+    """
+    mocker.patch.object(security_manager, "can_access", return_value=False)
+
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    existing.deleted_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    session_with_data.flush()
+
+    with pytest.raises(ImportFailedError) as excinfo:
+        import_dashboard(dashboard_config, overwrite=False)
+    assert "can_write" in str(excinfo.value)
+
+
+def test_import_existing_active_dashboard_overwrite_without_can_write_returns_existing(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    An *active* (not soft-deleted) dashboard re-imported with overwrite=True by
+    a caller without can_write must fall through to returning the existing row,
+    not raise the restore error. Case B is keyed on ``is_soft_deleted``, so the
+    fused ``needs_mutation`` condition must not pull active rows into the
+    restore-without-permission branch (pre-soft-delete overwrite behaviour).
+    """
+    mocker.patch.object(security_manager, "can_access", return_value=False)
+
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    assert existing.deleted_at is None
+
+    result = import_dashboard(dashboard_config, overwrite=True)
+
+    assert result.id == existing.id
+    assert result.deleted_at is None
+
+
+def test_import_soft_deleted_dashboard_ignore_permissions_restores_in_place(
+    mocker: MockerFixture,
+    session_with_data: Session,
+) -> None:
+    """
+    The example loader path: ignore_permissions=True with no logged-in
+    user. The needs_mutation gate must still trigger the overwrite path
+    so config["id"] is preserved on the fallthrough, otherwise the
+    example loader's re-import collides on the UUID unique index.
+    """
+    existing = (
+        session_with_data.query(Dashboard)
+        .filter(Dashboard.uuid == dashboard_config["uuid"])
+        .one_or_none()
+    )
+    assert existing is not None
+    original_id = existing.id
+    existing.deleted_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    session_with_data.flush()
+
+    dashboard = import_dashboard(
+        dashboard_config, overwrite=True, ignore_permissions=True
+    )
+
+    assert dashboard.id == original_id
+    assert dashboard.deleted_at is None
 
 
 def test_import_tag_logic_for_dashboards(session_with_schema: Session):
