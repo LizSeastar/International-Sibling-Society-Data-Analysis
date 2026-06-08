@@ -51,6 +51,7 @@ type ConfigType = {
   socketResponseTimeoutMs: number;
   pingSocketsIntervalMs: number;
   gcChannelsIntervalMs: number;
+  eventYieldBatchSize: number;
 };
 
 function defaultConfig(): ConfigType {
@@ -70,6 +71,9 @@ function defaultConfig(): ConfigType {
     socketResponseTimeoutMs: 60 * 1000,
     pingSocketsIntervalMs: 20 * 1000,
     gcChannelsIntervalMs: 120 * 1000,
+    // Number of stream events to process before yielding to the event loop.
+    // 0 disables yielding (process the whole batch synchronously).
+    eventYieldBatchSize: 100,
     statsd: {
       host: '127.0.0.1',
       port: 8125,
@@ -127,6 +131,7 @@ function applyEnvOverrides(config: ConfigType): ConfigType {
       (config.pingSocketsIntervalMs = toNumber(val)),
     GC_CHANNELS_INTERVAL_MS: val =>
       (config.gcChannelsIntervalMs = toNumber(val)),
+    EVENT_YIELD_BATCH_SIZE: val => (config.eventYieldBatchSize = toNumber(val)),
     REDIS_HOST: val => (config.redis.host = val),
     REDIS_PORT: val => (config.redis.port = toNumber(val)),
     REDIS_PASSWORD: val => (config.redis.password = val),
