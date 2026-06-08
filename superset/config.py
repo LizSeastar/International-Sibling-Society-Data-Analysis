@@ -1121,6 +1121,12 @@ SCREENSHOT_TILED_VIEWPORT_HEIGHT = 2000  # Height of each tile in pixels
 UPLOAD_FOLDER = BASE_DIR + "/static/uploads/"
 UPLOAD_CHUNK_SIZE = 4096
 
+# Optional upper bound (in bytes) on the size of a file accepted by the data
+# upload commands (CSV/Excel/columnar). When set, files larger than this are
+# rejected before their contents are read into memory. `None` disables the
+# check (no limit), preserving the previous behavior.
+UPLOAD_MAX_FILE_SIZE_BYTES: int | None = None
+
 # ---------------------------------------------------
 # Cache configuration
 # ---------------------------------------------------
